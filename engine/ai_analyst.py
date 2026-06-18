@@ -1,9 +1,18 @@
 """
 NEXUS OS — AI Analyst Service
-Event-driven LLM explainer using Groq API (llama-3.3-70b-versatile).
-Subscribes to anomaly and chat MQTT topics, generates diagnoses and answers.
+Supports two backends, selected via LLM_BACKEND env var:
+  - "ollama"  (default) — local Ollama server, no API key needed
+  - "groq"              — Groq Cloud, requires GROQ_API_KEY
 
-Requires: GROQ_API_KEY environment variable.
+Ollama usage:
+    export LLM_BACKEND=ollama          # or omit (default)
+    export OLLAMA_MODEL=llama3.2:3b    # or any model you have pulled
+    python engine/ai_analyst.py
+
+Groq usage (original):
+    export LLM_BACKEND=groq
+    export GROQ_API_KEY=gsk_...
+    python engine/ai_analyst.py
 """
 
 import paho.mqtt.client as mqtt
@@ -18,10 +27,26 @@ from threading import Lock
 # CONFIG
 # ============================================================
 BROKER = "localhost"
-PORT = 1883
-GROQ_API_KEY = "PLACEHOLDER_GROQ_API_KEY"
-GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-MODEL = "llama-3.3-70b-versatile"
+PORT   = 1883
+
+# Backend selection
+LLM_BACKEND = os.environ.get("LLM_BACKEND", "ollama").lower()
+
+# Ollama settings
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
+OLLAMA_MODEL    = os.environ.get("OLLAMA_MODEL", "llama3.2:3b")
+OLLAMA_URL      = f"{OLLAMA_BASE_URL}/v1/chat/completions"
+
+# Groq settings (fallback / explicit)
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+GROQ_URL     = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_MODEL   = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+
+# Resolve active model name for display
+if LLM_BACKEND == "groq":
+    MODEL = GROQ_MODEL
+else:
+    MODEL = OLLAMA_MODEL
 
 # MQTT Topics
 TOPIC_HEARTBEAT = "factory/pumphouse4/boiler/unit01/system/heartbeat"
@@ -239,50 +264,62 @@ class IncidentMemory:
 
 
 # ============================================================
-# GROQ API CLIENT
+# UNIFIED LLM CLIENT  (Ollama / Groq — OpenAI-compatible API)
 # ============================================================
-def call_groq(messages, json_mode=False, max_tokens=800):
-    """Call Groq API with retry logic."""
-    if not GROQ_API_KEY:
-        print("[AI Analyst] ERROR: GROQ_API_KEY not set!")
-        return None
+def call_llm(messages, json_mode=False, max_tokens=800):
+    """
+    Send a chat completion request to the active backend.
 
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json"
-    }
+    Ollama exposes an OpenAI-compatible /v1/chat/completions endpoint
+    since v0.1.24, so we can hit both with the same body shape.
+    json_mode uses response_format=json_object (supported by Ollama ≥0.3).
+    """
+    if LLM_BACKEND == "groq":
+        if not GROQ_API_KEY:
+            print("[AI Analyst] ERROR: GROQ_API_KEY not set! Set LLM_BACKEND=ollama or export GROQ_API_KEY.")
+            return None
+        url     = GROQ_URL
+        headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
+        model   = GROQ_MODEL
+        timeout = 15
+    else:
+        url     = OLLAMA_URL
+        headers = {"Content-Type": "application/json"}
+        model   = OLLAMA_MODEL
+        timeout = 120          # local inference can be slower than cloud
 
     body = {
-        "model": MODEL,
+        "model": model,
         "messages": messages,
         "temperature": 0.2,
         "max_tokens": max_tokens,
     }
-
     if json_mode:
         body["response_format"] = {"type": "json_object"}
 
     for attempt in range(3):
         try:
-            resp = requests.post(GROQ_URL, headers=headers, json=body, timeout=15)
+            resp = requests.post(url, headers=headers, json=body, timeout=timeout)
             if resp.status_code == 200:
-                data = resp.json()
-                content = data["choices"][0]["message"]["content"]
-                return content
-            elif resp.status_code == 429:
+                return resp.json()["choices"][0]["message"]["content"]
+            elif resp.status_code == 429 and LLM_BACKEND == "groq":
                 wait = 2 ** attempt
-                print(f"[AI Analyst] Rate limited. Retrying in {wait}s...")
+                print(f"[AI Analyst] Rate limited. Retrying in {wait}s…")
                 time.sleep(wait)
             else:
-                print(f"[AI Analyst] Groq API error {resp.status_code}: {resp.text[:200]}")
+                print(f"[AI Analyst] {LLM_BACKEND} error {resp.status_code}: {resp.text[:200]}")
                 return None
         except requests.exceptions.Timeout:
-            print(f"[AI Analyst] Request timeout (attempt {attempt+1}/3)")
+            print(f"[AI Analyst] Timeout (attempt {attempt+1}/3, backend={LLM_BACKEND})")
         except Exception as e:
             print(f"[AI Analyst] Request error: {e}")
             return None
 
     return None
+
+
+# Backwards-compat alias used throughout the class
+call_groq = call_llm
 
 
 # ============================================================
@@ -716,17 +753,21 @@ A SESSION INCIDENT HISTORY block is provided with each request. Cross-reference 
         self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "online"}))
 
     def run(self):
-        if not GROQ_API_KEY:
+        if LLM_BACKEND == "groq" and not GROQ_API_KEY:
             print("=" * 60)
-            print("  ERROR: GROQ_API_KEY environment variable not set!")
-            print("  Set it with: export GROQ_API_KEY='your-key-here'")
+            print("  ERROR: LLM_BACKEND=groq but GROQ_API_KEY is not set!")
+            print("  Switch to local: export LLM_BACKEND=ollama")
+            print("  Or set key:      export GROQ_API_KEY='gsk_...'")
             print("=" * 60)
             return
 
         print("=" * 60)
         print("  NEXUS OS — AI Analyst Service")
-        print(f"  Model: {MODEL}")
-        print(f"  Broker: {BROKER}:{PORT}")
+        print(f"  Backend: {LLM_BACKEND.upper()}")
+        print(f"  Model  : {MODEL}")
+        print(f"  Broker : {BROKER}:{PORT}")
+        if LLM_BACKEND == "ollama":
+            print(f"  Ollama : {OLLAMA_BASE_URL}")
         print("=" * 60)
 
         self.mqtt_client.on_connect = self.on_connect
