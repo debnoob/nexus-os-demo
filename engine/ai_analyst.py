@@ -1,17 +1,9 @@
 """
 NEXUS OS — AI Analyst Service
-Supports two backends, selected via LLM_BACKEND env var:
-  - "ollama"  (default) — local Ollama server, no API key needed
-  - "groq"              — Groq Cloud, requires GROQ_API_KEY
+Connects to local Ollama server.
 
 Ollama usage:
-    export LLM_BACKEND=ollama          # or omit (default)
     export OLLAMA_MODEL=llama3.2:3b    # or any model you have pulled
-    python engine/ai_analyst.py
-
-Groq usage (original):
-    export LLM_BACKEND=groq
-    export GROQ_API_KEY=gsk_...
     python engine/ai_analyst.py
 """
 
@@ -19,9 +11,47 @@ import paho.mqtt.client as mqtt
 import json
 import os
 import time
+import uuid
 import requests
 from collections import deque
 from threading import Lock
+from dotenv import load_dotenv
+load_dotenv()
+
+# Deterministic pre-analysis layer — must import after load_dotenv
+from deterministic_analyst import (
+    build_physics_brief,
+    format_brief_for_llm,
+    HYPOTHESIS_LABELS,
+)
+
+# ============================================================
+# RAG CONFIG
+# ============================================================
+RAG_SERVER_URL = os.environ.get("RAG_SERVER_URL", "http://localhost:8001")
+RAG_TOP_K = 4
+
+
+def rag_retrieve(query: str) -> str:
+    """Query the RAG server and return formatted context chunks, or empty string on failure."""
+    try:
+        resp = requests.post(
+            f"{RAG_SERVER_URL}/api/search",
+            json={"query": query, "top_k": RAG_TOP_K},
+            timeout=10,
+        )
+        if resp.status_code != 200:
+            return ""
+        results = resp.json().get("results", [])
+        if not results:
+            return ""
+        parts = []
+        for i, r in enumerate(results, 1):
+            src = r.get("filename", "manual")
+            parts.append(f"[Excerpt {i} — {src}]\n{r['text']}")
+        return "\n\n".join(parts)
+    except Exception:
+        return ""
 
 # ============================================================
 # CONFIG
@@ -29,24 +59,11 @@ from threading import Lock
 BROKER = "localhost"
 PORT   = 1883
 
-# Backend selection
-LLM_BACKEND = os.environ.get("LLM_BACKEND", "ollama").lower()
-
 # Ollama settings
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
-OLLAMA_MODEL    = os.environ.get("OLLAMA_MODEL", "llama3.2:3b")
-OLLAMA_URL      = f"{OLLAMA_BASE_URL}/v1/chat/completions"
-
-# Groq settings (fallback / explicit)
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
-GROQ_URL     = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_MODEL   = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
-
-# Resolve active model name for display
-if LLM_BACKEND == "groq":
-    MODEL = GROQ_MODEL
-else:
-    MODEL = OLLAMA_MODEL
+OLLAMA_MODEL    = os.environ.get("OLLAMA_MODEL", "my-boilerSim3:latest")
+OLLAMA_URL      = f"{OLLAMA_BASE_URL}/api/chat"
+OLLAMA_NUM_CTX  = int(os.environ.get("OLLAMA_NUM_CTX", "4096"))
 
 # MQTT Topics
 TOPIC_HEARTBEAT = "factory/pumphouse4/boiler/unit01/system/heartbeat"
@@ -57,8 +74,51 @@ TOPIC_CHAT_OUT = "factory/pumphouse4/boiler/unit01/ai/response"
 TOPIC_DIAGNOSIS = "factory/pumphouse4/boiler/unit01/ai/diagnosis"
 TOPIC_AI_STATUS = "factory/pumphouse4/boiler/unit01/ai/status"
 
+# Closed-loop autonomous control
+TOPIC_CONTROL_CMD    = "factory/pumphouse4/boiler/control/setpoint"      # AI → engine command bus
+TOPIC_CONTROL_ACTION = "factory/pumphouse4/boiler/unit01/ai/control_action"  # AI → dashboard console
+
 # Debounce: one diagnosis per anomaly event
 DIAGNOSIS_COOLDOWN = 30  # seconds between diagnoses
+
+BASELINES = {
+    "steam_pressure": 10.0,
+    "steam_temperature": 180.0,
+    "steam_flow": 2300.0,
+    "drum_level": 400.0,
+    "feedwater_flow": 2300.0,
+    "feedwater_temp": 95.0,
+    "fuel_flow": 138.0,
+    "air_flow": 1518.0,
+    "o2_percent": 3.2,
+    "flue_gas_temp": 198.0,
+    "tube_health": 97.0,
+    "efficiency": 87.0,
+}
+
+THRESHOLDS = {
+    "steam_pressure_high": 13.0,
+    "steam_pressure_trip": 13.5,
+    "drum_level_low": 280.0,
+    "drum_level_critical": 200.0,
+    "flue_gas_temp_high": 240.0,
+    "o2_percent_high": 5.5,
+    "o2_percent_low": 2.0,
+    "tube_health_inspect": 70.0,
+}
+
+OPTIMAL = {
+    "o2_percent_low": 2.0,
+    "o2_percent_high": 4.0,
+    "air_fuel_ratio": 11.0,
+}
+
+
+def _as_float(value, default=0.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
 # ============================================================
 # TELEMETRY RING BUFFER (last N minutes of context)
@@ -126,6 +186,10 @@ class TelemetryBuffer:
             f"Flame: {'ON' if tags.get('flame_status',1) else 'OFF'}\n"
             f"Safety Valve: {'OPEN' if tags.get('safety_valve',0) else 'CLOSED'}"
         )
+
+    def get_recent_samples(self, last_n=30):
+        with self.lock:
+            return list(self.buffer)[-last_n:]
 
 
 # ============================================================
@@ -264,64 +328,49 @@ class IncidentMemory:
 
 
 # ============================================================
-# UNIFIED LLM CLIENT  (Ollama / Groq — OpenAI-compatible API)
+# UNIFIED LLM CLIENT  (Ollama)
 # ============================================================
 def call_llm(messages, json_mode=False, max_tokens=800):
     """
-    Send a chat completion request to the active backend.
-
-    Ollama exposes an OpenAI-compatible /v1/chat/completions endpoint
-    since v0.1.24, so we can hit both with the same body shape.
-    json_mode uses response_format=json_object (supported by Ollama ≥0.3).
+    Send a chat completion request to the native Ollama server.
+    Optimized for Intel Mac CPU inference over local Wi-Fi.
     """
-    if LLM_BACKEND == "groq":
-        if not GROQ_API_KEY:
-            print("[AI Analyst] ERROR: GROQ_API_KEY not set! Set LLM_BACKEND=ollama or export GROQ_API_KEY.")
-            return None
-        url     = GROQ_URL
-        headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
-        model   = GROQ_MODEL
-        timeout = 15
-    else:
-        url     = OLLAMA_URL
-        headers = {"Content-Type": "application/json"}
-        model   = OLLAMA_MODEL
-        timeout = 120          # local inference can be slower than cloud
+    url     = OLLAMA_URL
+    headers = {"Content-Type": "application/json"}
+    model   = OLLAMA_MODEL
+    timeout = 90   # Smaller prompts (PhysicsBrief vs raw dump) comfortably fit in 90s
 
     body = {
         "model": model,
         "messages": messages,
-        "temperature": 0.2,
-        "max_tokens": max_tokens,
+        "stream": False,
+        "keep_alive": "1h",  # Crucial: Keeps model in Mac's RAM between alerts
+        "options": {
+            "temperature": 0.2,
+            "num_predict": max_tokens,
+            "num_ctx": OLLAMA_NUM_CTX
+        }
     }
+    
     if json_mode:
-        body["response_format"] = {"type": "json_object"}
+        body["format"] = "json"  # Native Ollama JSON mode
 
     for attempt in range(3):
         try:
             resp = requests.post(url, headers=headers, json=body, timeout=timeout)
             if resp.status_code == 200:
-                return resp.json()["choices"][0]["message"]["content"]
-            elif resp.status_code == 429 and LLM_BACKEND == "groq":
-                wait = 2 ** attempt
-                print(f"[AI Analyst] Rate limited. Retrying in {wait}s…")
-                time.sleep(wait)
+                # Native Ollama response parsing
+                return resp.json()["message"]["content"]
             else:
-                print(f"[AI Analyst] {LLM_BACKEND} error {resp.status_code}: {resp.text[:200]}")
+                print(f"[AI Analyst] Ollama error {resp.status_code}: {resp.text[:200]}")
                 return None
         except requests.exceptions.Timeout:
-            print(f"[AI Analyst] Timeout (attempt {attempt+1}/3, backend={LLM_BACKEND})")
+            print(f"[AI Analyst] Timeout (attempt {attempt+1}/3)")
         except Exception as e:
             print(f"[AI Analyst] Request error: {e}")
             return None
 
     return None
-
-
-# Backwards-compat alias used throughout the class
-call_groq = call_llm
-
-
 # ============================================================
 # AI ANALYST SERVICE
 # ============================================================
@@ -331,9 +380,19 @@ class AIAnalyst:
         self.stats = ShiftStats()
         self.memory = IncidentMemory()  # session incident log for pattern correlation
         self.chat_history = deque(maxlen=6)  # last 3 Q&A pairs for follow-up context
-        self.mqtt_client = mqtt.Client(client_id="nexus_ai_analyst")
+        # Use a unique client ID so a second analyst process or restart does not
+        # kick the existing session off the broker mid-response.
+        client_id = f"nexus_ai_analyst_{uuid.uuid4().hex[:8]}"
+        self.mqtt_client = mqtt.Client(client_id=client_id)
         self.last_diagnosis_time = 0
         self.last_anomaly_score = 0
+
+        # ── Autonomous closed-loop controller state ─────────────────────
+        # Deterministic policy (no LLM dependency) so the loop closes reliably.
+        self.autopilot_engaged = False
+        self.fgt_hist = deque(maxlen=12)   # flue gas temp trend
+        self.th_hist  = deque(maxlen=12)   # tube health trend
+        self.last_control_action = 0
 
     def on_connect(self, client, userdata, flags, rc):
         if rc == 0:
@@ -344,7 +403,7 @@ class AIAnalyst:
             client.subscribe(TOPIC_CHAT_IN)
             print("[AI Analyst] ✓ Subscribed to heartbeat, anomaly, alerts, and chat topics")
             # Publish online status
-            client.publish(TOPIC_AI_STATUS, json.dumps({"status": "online"}))
+            client.publish(TOPIC_AI_STATUS, json.dumps({"status": "online"}), qos=1)
         else:
             print(f"[AI Analyst] ✗ Connection failed: {rc}")
 
@@ -356,6 +415,7 @@ class AIAnalyst:
             if topic == TOPIC_HEARTBEAT:
                 self.telemetry.add(payload)
                 self.stats.record_reading(payload)
+                self.evaluate_autonomous_control(payload)
 
             elif topic == TOPIC_ANOMALY:
                 self.handle_anomaly(payload)
@@ -368,6 +428,107 @@ class AIAnalyst:
 
         except Exception as e:
             print(f"[AI Analyst] Message error: {e}")
+
+    # ============================================================
+    # AUTONOMOUS CLOSED-LOOP CONTROLLER
+    # ============================================================
+    def evaluate_autonomous_control(self, payload):
+        """
+        Deterministic policy that watches the degradation signature and, when it
+        develops, autonomously dispatches a corrective control command to the
+        engine — genuinely bending the physics, not just annotating a chart.
+
+        Trigger: tube health falling AND flue-gas temp rising while in a
+        degrading/critical mode. Re-arms once the boiler is healthy again.
+        """
+        tags = payload.get("tags", {})
+        mode = payload.get("mode", "NORMAL")
+        fgt  = tags.get("flue_gas_temp")
+        th   = tags.get("tube_health")
+        if fgt is None or th is None:
+            return
+
+        self.fgt_hist.append(fgt)
+        self.th_hist.append(th)
+
+        # Healthy again → stand down so the AI can act on the next event
+        if mode == "NORMAL":
+            if self.autopilot_engaged:
+                print("[AI Analyst] 🤖 Boiler stable — autopilot standing down.")
+            self.autopilot_engaged = False
+            return
+
+        if self.autopilot_engaged:
+            return
+
+        degrading = mode in ("DEGRADING", "CRITICAL")
+
+        # Fouling signature from the recent trend
+        signature = False
+        if len(self.th_hist) >= 6:
+            th_slope  = self.th_hist[-1] - self.th_hist[0]
+            fgt_slope = self.fgt_hist[-1] - self.fgt_hist[0]
+            signature = (th_slope < -0.5) and (fgt_slope > 2.0)
+
+        # Let degradation visibly develop first, then intervene
+        if degrading and (th < 88.0 or fgt > 215.0 or signature):
+            self.engage_autopilot(tags)
+
+    def engage_autopilot(self, tags):
+        """Dispatch the corrective control command + UI action event."""
+        self.autopilot_engaged = True
+        self.last_control_action = time.time()
+        ts = time.strftime("%H:%M:%S")
+
+        fgt  = tags.get("flue_gas_temp", 0)
+        th   = tags.get("tube_health", 0)
+        eff  = tags.get("efficiency", 0)
+        fuel = tags.get("fuel_flow", 0)
+
+        reason = (f"Tube-fouling signature detected: flue-gas {fgt:.0f}°C rising while "
+                  f"tube health {th:.0f}% falls. Trimming excess air, reducing firing "
+                  f"rate, and initiating soot blow to arrest the degradation slope.")
+
+        # 1) Engine command bus — this actually changes the physics
+        command = {
+            "action": "arrest_degradation",
+            "autopilot": True,
+            "o2_setpoint": 2.8,               # trim excess air → recover efficiency
+            "pressure_setpoint": 9.5,         # reduce firing rate → less thermal stress
+            "firing_reduction_pct": 12,
+            "degradation_rate_factor": 0.33,  # cut fouling accumulation ~67%
+            "soot_blow": True,                # one-shot partial UA recovery
+            "reason": reason,
+            "timestamp": time.time(),
+        }
+        self.mqtt_client.publish(TOPIC_CONTROL_CMD, json.dumps(command), qos=1)
+
+        # 2) Human-readable action event for the dashboard control console
+        action_event = {
+            "type": "control_action",
+            "headline": "AI Autopilot engaged — arresting tube fouling",
+            "timestamp": ts,
+            "setpoints": {"o2_percent": 2.8, "steam_pressure_bar": 9.5},
+            "firing_reduction_pct": 12,
+            "degradation_slope_reduction_pct": 67,
+            "soot_blow": True,
+            "reason": reason,
+            "before": {
+                "flue_gas_temp": round(fgt, 1),
+                "tube_health": round(th, 1),
+                "efficiency": round(eff, 1),
+                "fuel_flow": round(fuel, 1),
+            },
+            "commands": [
+                "SET o2_setpoint = 2.8 %",
+                "SET steam_pressure_setpoint = 9.5 bar",
+                "REDUCE firing_rate -12 %",
+                "INITIATE soot_blow",
+            ],
+        }
+        self.mqtt_client.publish(TOPIC_CONTROL_ACTION, json.dumps(action_event), qos=1)
+        print(f"[AI Analyst] 🤖 AUTONOMOUS CONTROL — autopilot engaged at {ts}, "
+              f"corrective command dispatched to engine.")
 
     def handle_anomaly(self, payload):
         """Generate diagnosis when anomaly score crosses threshold."""
@@ -386,105 +547,103 @@ class AIAnalyst:
         self.stats.record_anomaly()
 
         print(f"[AI Analyst] 🔍 Anomaly detected (score: {score}%). Generating diagnosis...")
+        self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "analyzing"}), qos=1)
 
-        # Publish "analyzing" status
-        self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "analyzing"}))
+        # ── Deterministic pre-analysis ─────────────────────────────────────
+        samples = self.telemetry.get_recent_samples(last_n=30)
+        brief   = build_physics_brief(samples)
+        physics_block = format_brief_for_llm(brief, context="diagnosis")
+        print(f"[AI Analyst] 🧮 Deterministic verdict: {brief.hypothesis_label} [{brief.confidence}]")
+        if brief.pid_issues:
+            for pi in brief.pid_issues:
+                print(f"[AI Analyst] 🔧 PID issue [{pi.loop}]: {pi.symptom}")
+        # ─────────────────────────────────────────────────────────────────
 
-        latest = self.telemetry.get_latest_summary()
-        trend = self.telemetry.get_context(last_n=15)
+        # ── RAG: fetch relevant manual context ────────────────────────────
+        rag_query = f"{brief.hypothesis_label} boiler anomaly diagnosis corrective action"
+        manual_context = rag_retrieve(rag_query)
+        manual_block = (
+            f"BOILER MANUAL EXCERPTS (authoritative reference):\n{manual_context}\n\n"
+            if manual_context else ""
+        )
+        # ─────────────────────────────────────────────────────────────────
 
         messages = [
             {
                 "role": "system",
-                "content": """You are an expert industrial boiler telemetry analyzer specializing in real-time fault diagnosis and thermodynamic root cause analysis for BOILER-01, a high-pressure industrial boiler monitored by the NEXUS OS platform.
-
-**Your Core Responsibilities:**
-1. Thoroughly analyze live telemetry streams for thermodynamic anomalies, equipment degradation, and safety-critical conditions
-2. Identify fault signatures by correlating multi-sensor deviations against known failure modes
-3. Provide actionable, safety-first maintenance recommendations with confidence scores
-
-**Asset Baseline Knowledge (BOILER-01 Normal Operation):**
-- Steam Pressure: 10.0 bar (setpoint) | Steam Temperature: ~180°C (follows saturation curve + 5°C superheat)
-- Steam Flow: ~2300 kg/hr | Drum Level: 400mm (setpoint, LOW alarm <280mm, CRITICAL <200mm)
-- Feedwater Flow: ~2300 kg/hr | Feedwater Temp: ~95°C
-- Fuel Flow: ~138 m³/hr | Air Flow: ~11x fuel flow | O2: 3.2% (optimal combustion)
-- Flue Gas Temp: ~198°C (HIGH alarm >240°C) | Tube Health: 97% | Efficiency: ~87%
-- Safety: Flame ON, Safety Valve CLOSED (lifts >13.5 bar)
-
-**Known Fault Signatures (match telemetry against these):**
-- TUBE FOULING/SCALING: Fuel flow ↑ + Flue gas temp ↑ + Steam temp ↓ + Efficiency ↓ + O2 drift ↑ + Tube health ↓. Root cause: scale on heat transfer surfaces. Heat escapes up stack instead of transferring to water.
-- DRUM LEVEL LOSS: Drum level ↓ below 280mm. Feedwater control failure or steam demand exceeding supply. Below 200mm = dry-firing risk = potential catastrophic tube rupture.
-- FLAME FAILURE/ESD: Flame OFF + Fuel/Air = 0 + O2 = 20.9% (atmospheric) + decaying pressure/temp. Emergency shutdown state. Critical safety event.
-- OVERPRESSURE: Steam pressure >13 bar trending up. Safety valve lift imminent at 13.5 bar.
-
-**Analysis Process:**
-1. **Gather Context**: Examine current readings AND the recent trend window provided
-2. **Initial Scan**: Compare every sensor against baseline; flag deviations >5%
-3. **Deep Analysis**: Examine correlated deviations:
-   - Combustion side: Check fuel/air/O2/flue gas temp relationships
-   - Water side: Verify drum level vs feedwater/steam flow mass balance
-   - Heat transfer: Assess efficiency vs flue gas temp vs steam temp coupling
-4. **Synthesize Findings**: Match deviation pattern to known fault signatures
-5. **Prioritize**: Rank by safety risk first, then asset damage risk, then efficiency loss
-6. **Generate Report**: Output strict JSON per the format below
-
-**Quality Standards:**
-- Every finding cites specific sensor values with deviation from baseline
-- Severity strictly assigned: critical (safety risk/ESD), high (asset damage imminent), warning (degradation trending), medium (efficiency loss), low (minor drift)
-- Recommendations are specific, sequenced actions an operator can execute
-- Never hallucinate sensor data not present in the telemetry provided
-
-**Incident History Correlation:**
-A SESSION INCIDENT HISTORY block is provided with each request. Cross-reference the current event against it:
-- If the same tag/fault has alerted repeatedly this session, say so explicitly with the count (e.g., "Third flue gas temp spike this session — the recurrence pattern matches progressive tube fouling buildup, not a one-off transient")
-- A recurring pattern raises confidence in a progressive fault; an isolated first occurrence may be transient
-- Put this correlation in the "pattern_note" field; set it to null if there is no meaningful pattern
-
-**Output Format (strict JSON only):**
-{
-  "probable_cause": "concise fault title",
-  "severity": "critical|high|warning|medium|low",
-  "explanation": "2-3 sentences: physical root cause citing specific values",
-  "recommended_action": "specific sequenced operator actions",
-  "confidence": 0-100,
-  "pattern_note": "string correlating this event with prior session incidents, or null",
-  "deviated_sensors": [
-    {"sensor": "name", "value": current, "baseline": normal, "severity": "level"}
-  ]
-}
-
-**Edge Cases:**
-- All sensors nominal but anomaly flagged: Report possible ML false positive from sensor noise; severity "low"; recommend continued observation
-- Multiple simultaneous fault signatures: Report the most safety-critical as primary cause; list secondary findings in explanation
-- Contradictory readings (e.g., physics-impossible combinations): Flag probable sensor/instrumentation fault rather than process fault
-- Insufficient trend data: State analysis is based on snapshot only; reduce confidence score by 20 points"""
+                "content": (
+                    "You are a boiler maintenance engineer AI for NEXUS OS. "
+                    "A deterministic physics engine has already classified the fault — "
+                    "your job is to narrate the diagnosis and confirm the corrective actions. "
+                    "Return your response as JSON with: "
+                    "\"probable_cause\" (string, use the provided hypothesis label exactly), "
+                    "\"severity\" (string: critical/high/warning/low), "
+                    "\"explanation\" (string, 2-3 sentences — cite the specific sensor values provided), "
+                    "\"recommended_action\" (string, reference the numbered actions provided — add timing/urgency), "
+                    "\"confidence\" (number 0-100, use the deterministic confidence level), "
+                    "\"pattern_note\" (string or null — cite SESSION HISTORY if this repeats), "
+                    "\"deviated_sensors\" (array of objects: sensor, value, baseline, severity — copy from the deviating sensors list)."
+                )
             },
             {
                 "role": "user",
                 "content": (
-                    f"An anomaly has been detected on BOILER-01 with a score of {score}%.\n\n"
-                    f"CURRENT READINGS:\n{latest}\n\n"
-                    f"RECENT TREND (last 15 seconds):\n{trend}\n\n"
+                    f"Anomaly score: {score}% on BOILER-01.\n\n"
+                    f"{physics_block}\n\n"
+                    f"{manual_block}"
                     f"SESSION INCIDENT HISTORY:\n{self.memory.summary()}\n\n"
-                    "Analyze this data and provide your diagnosis as JSON."
+                    "Return the incident diagnosis as JSON."
                 )
             }
         ]
 
-        response = call_groq(messages, json_mode=True)
+        response = call_llm(messages, json_mode=True)
         if response:
             try:
                 diagnosis = json.loads(response)
-                self.mqtt_client.publish(TOPIC_DIAGNOSIS, json.dumps(diagnosis))
+                # Guarantee the deterministic hypothesis wins even if LLM drifts
+                if "probable_cause" not in diagnosis or not diagnosis["probable_cause"]:
+                    diagnosis["probable_cause"] = brief.hypothesis_label
+                diagnosis["_deterministic_hypothesis"] = brief.primary_hypothesis
+                diagnosis["_pid_issues"] = [
+                    {"loop": pi.loop, "symptom": pi.symptom, "fix": pi.recommended_action}
+                    for pi in brief.pid_issues
+                ]
+                self.mqtt_client.publish(TOPIC_DIAGNOSIS, json.dumps(diagnosis), qos=1)
                 self.memory.record_diagnosis(diagnosis)
                 print(f"[AI Analyst] ✅ Diagnosis published: {diagnosis.get('probable_cause', '?')}")
             except json.JSONDecodeError:
-                print(f"[AI Analyst] ⚠ Non-JSON response from Groq: {response[:100]}")
+                print(f"[AI Analyst] ⚠ Non-JSON response from AI: {response[:100]}")
         else:
-            print("[AI Analyst] ⚠ No response from Groq API")
+            # Fallback: publish deterministic-only diagnosis without LLM narrative
+            fallback = {
+                "probable_cause": brief.hypothesis_label,
+                "severity": brief.confidence.lower(),
+                "explanation": (
+                    f"Deterministic analysis identified {brief.hypothesis_label}. "
+                    f"Deviating sensors: {', '.join(d.sensor for d in brief.deviating_sensors[:3])}."
+                ),
+                "recommended_action": " | ".join(brief.corrective_actions[:2]),
+                "confidence": 80 if brief.confidence == "HIGH" else 50,
+                "pattern_note": None,
+                "deviated_sensors": [
+                    {"sensor": d.sensor, "value": d.value,
+                     "baseline": d.baseline, "severity": d.severity}
+                    for d in brief.deviating_sensors[:5]
+                ],
+                "_deterministic_hypothesis": brief.primary_hypothesis,
+                "_pid_issues": [
+                    {"loop": pi.loop, "symptom": pi.symptom, "fix": pi.recommended_action}
+                    for pi in brief.pid_issues
+                ],
+                "_llm_unavailable": True,
+            }
+            self.mqtt_client.publish(TOPIC_DIAGNOSIS, json.dumps(fallback), qos=1)
+            self.memory.record_diagnosis(fallback)
+            print("[AI Analyst] ⚠ LLM unavailable — deterministic-only diagnosis published")
 
         # Reset status
-        self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "online"}))
+        self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "online"}), qos=1)
 
     def handle_alert(self, payload):
         """Generate diagnosis when critical alerts fire."""
@@ -501,58 +660,164 @@ A SESSION INCIDENT HISTORY block is provided with each request. Cross-reference 
         self.last_diagnosis_time = now
 
         print(f"[AI Analyst] 🚨 Alert [{severity}]: {payload.get('message','')}. Generating diagnosis...")
-        self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "analyzing"}))
+        self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "analyzing"}), qos=1)
 
-        latest = self.telemetry.get_latest_summary()
-        trend = self.telemetry.get_context(last_n=15)
+        # ── Deterministic pre-analysis ─────────────────────────────────────
+        samples = self.telemetry.get_recent_samples(last_n=30)
+        brief   = build_physics_brief(samples)
+        physics_block = format_brief_for_llm(brief, context="diagnosis")
+        print(f"[AI Analyst] 🧮 Deterministic verdict: {brief.hypothesis_label} [{brief.confidence}]")
+        if brief.pid_issues:
+            for pi in brief.pid_issues:
+                print(f"[AI Analyst] 🔧 PID issue [{pi.loop}]: {pi.symptom}")
+        # ─────────────────────────────────────────────────────────────────
+
+        # ── RAG: fetch relevant manual excerpts for this alert tag ─────────
+        rag_query = f"{payload.get('tag','')} {brief.hypothesis_label} boiler alarm corrective"
+        manual_context = rag_retrieve(rag_query)
+        manual_block = (
+            f"BOILER MANUAL EXCERPTS (authoritative reference):\n{manual_context}\n\n"
+            if manual_context else ""
+        )
+        # ─────────────────────────────────────────────────────────────────
 
         messages = [
             {
                 "role": "system",
                 "content": (
-                    "You are a boiler maintenance engineer AI assistant for NEXUS OS. "
-                    "An alert has fired. Analyze the telemetry and provide a diagnosis. "
-                    "Cross-reference the SESSION INCIDENT HISTORY: if this alert repeats a pattern seen "
-                    "earlier in the session (e.g., the same tag alerting multiple times), state the "
-                    "correlation explicitly with the count in a \"pattern_note\" field — recurring episodes "
-                    "suggest a progressive fault, not a transient. Set pattern_note to null if no pattern. "
-                    "Return your response as a JSON object with these fields: "
-                    "\"probable_cause\" (string, concise title), "
-                    "\"severity\" (string: critical/high/warning/medium/low), "
-                    "\"explanation\" (string, 2-3 sentences explaining what's happening), "
-                    "\"recommended_action\" (string, specific actionable step), "
-                    "\"confidence\" (number 0-100), "
-                    "\"pattern_note\" (string or null), "
-                    "\"deviated_sensors\" (array of objects with \"sensor\", \"value\", \"baseline\", \"severity\" fields)."
+                    "You are a boiler maintenance engineer AI for NEXUS OS. "
+                    "A deterministic physics engine has classified the fault — your job is to "
+                    "confirm, explain, and prioritise the corrective actions based on the alert context. "
+                    "When BOILER MANUAL EXCERPTS are provided, cite them. "
+                    "Cross-reference SESSION INCIDENT HISTORY: if this alert repeats, flag it in pattern_note. "
+                    "Return JSON with: probable_cause, severity (critical/high/warning/low), "
+                    "explanation (2-3 sentences with actual sensor values), "
+                    "recommended_action (prioritised steps with urgency/timing), "
+                    "confidence (0-100), pattern_note (string or null), "
+                    "deviated_sensors (array: sensor, value, baseline, severity)."
                 )
             },
             {
                 "role": "user",
                 "content": (
-                    f"ALERT FIRED:\n"
-                    f"Severity: {severity}\n"
-                    f"Message: {payload.get('message','')}\n"
-                    f"Tag: {payload.get('tag','')} = {payload.get('value','')}\n"
-                    f"Threshold: {payload.get('threshold','')}\n\n"
-                    f"CURRENT READINGS:\n{latest}\n\n"
-                    f"RECENT TREND (last 15 seconds):\n{trend}\n\n"
+                    f"ALERT FIRED on BOILER-01:\n"
+                    f"  Severity : {severity}\n"
+                    f"  Message  : {payload.get('message','')}\n"
+                    f"  Tag      : {payload.get('tag','')} = {payload.get('value','')} "
+                    f"(threshold {payload.get('threshold','?')})\n\n"
+                    f"{physics_block}\n\n"
+                    f"{manual_block}"
                     f"SESSION INCIDENT HISTORY:\n{self.memory.summary()}\n\n"
-                    "Analyze this data and provide your diagnosis as JSON."
+                    "Return the incident diagnosis as JSON."
                 )
             }
         ]
 
-        response = call_groq(messages, json_mode=True)
+        response = call_llm(messages, json_mode=True)
         if response:
             try:
                 diagnosis = json.loads(response)
-                self.mqtt_client.publish(TOPIC_DIAGNOSIS, json.dumps(diagnosis))
+                if "probable_cause" not in diagnosis or not diagnosis["probable_cause"]:
+                    diagnosis["probable_cause"] = brief.hypothesis_label
+                diagnosis["_deterministic_hypothesis"] = brief.primary_hypothesis
+                diagnosis["_pid_issues"] = [
+                    {"loop": pi.loop, "symptom": pi.symptom, "fix": pi.recommended_action}
+                    for pi in brief.pid_issues
+                ]
+                self.mqtt_client.publish(TOPIC_DIAGNOSIS, json.dumps(diagnosis), qos=1)
                 self.memory.record_diagnosis(diagnosis)
                 print(f"[AI Analyst] ✅ Diagnosis published: {diagnosis.get('probable_cause', '?')}")
             except json.JSONDecodeError:
                 print(f"[AI Analyst] ⚠ Non-JSON response: {response[:100]}")
+        else:
+            # Fallback: publish deterministic-only diagnosis
+            fallback = {
+                "probable_cause": brief.hypothesis_label,
+                "severity": severity.lower(),
+                "explanation": (
+                    f"Alert fired: {payload.get('message','')}. "
+                    f"Deterministic analysis confirms {brief.hypothesis_label}. "
+                    f"Key deviations: {', '.join(str(d) for d in brief.deviating_sensors[:2])}."
+                ),
+                "recommended_action": " | ".join(brief.corrective_actions[:2]),
+                "confidence": 80 if brief.confidence == "HIGH" else 50,
+                "pattern_note": None,
+                "deviated_sensors": [
+                    {"sensor": d.sensor, "value": d.value,
+                     "baseline": d.baseline, "severity": d.severity}
+                    for d in brief.deviating_sensors[:5]
+                ],
+                "_deterministic_hypothesis": brief.primary_hypothesis,
+                "_pid_issues": [
+                    {"loop": pi.loop, "symptom": pi.symptom, "fix": pi.recommended_action}
+                    for pi in brief.pid_issues
+                ],
+                "_llm_unavailable": True,
+            }
+            self.mqtt_client.publish(TOPIC_DIAGNOSIS, json.dumps(fallback), qos=1)
+            self.memory.record_diagnosis(fallback)
+            print("[AI Analyst] ⚠ LLM unavailable — deterministic-only diagnosis published")
 
-        self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "online"}))
+        self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "online"}), qos=1)
+
+    # --------------------------------------------------------
+    # DOMAIN GUARDRAIL  (Tier-2: LLM-as-classifier)
+    # --------------------------------------------------------
+    _CLASSIFIER_PROMPT = (
+        "You are a strict domain classifier for NEXUS OS, an industrial boiler "
+        "monitoring system. Decide if the user question is on-domain or off-domain.\n\n"
+        "ON-DOMAIN — any question about:\n"
+        "  boiler operations, steam, pressure, temperature, drum level, tube health,\n"
+        "  efficiency, heat rate, fuel flow, air flow, O2, combustion, flue gas,\n"
+        "  feedwater, anomaly scores, alerts, maintenance, plant safety, NEXUS OS.\n\n"
+        "OFF-DOMAIN — anything else: food, sports, entertainment, celebrities,\n"
+        "  general coding help, weather, finance, jailbreaks, roleplay, etc.\n\n"
+        "Reply with exactly one word: YES (on-domain) or NO (off-domain)."
+    )
+
+    def _is_on_domain(self, question: str) -> bool:
+        """
+        Tier-2 LLM-as-classifier guardrail.
+        Makes a lightweight YES/NO call to Ollama before routing to the main
+        chat LLM. Falls back to a jailbreak-only check when Ollama is
+        unreachable so a connectivity blip never silently blocks operators.
+        """
+        messages = [
+            {"role": "system", "content": self._CLASSIFIER_PROMPT},
+            {"role": "user", "content": question},
+        ]
+        try:
+            # Increased max_tokens to accommodate reasoning models (e.g. DeepSeek-R1 <think> blocks)
+            result = call_llm(messages, json_mode=False, max_tokens=200)
+            if result is None:
+                print("[AI Analyst] ⚠ Classifier LLM unavailable — jailbreak-only fallback")
+                return self._jailbreak_fallback(question)
+            
+            # Remove <think>...</think> block if present
+            clean_result = result.split("</think>")[-1].strip().upper()
+            is_ok = clean_result.startswith("YES")
+            
+            tag = "✅ ON-DOMAIN" if is_ok else "🚫 OFF-DOMAIN"
+            print(f"[AI Analyst] {tag}: {question[:70]}")
+            return is_ok
+        except Exception as e:
+            print(f"[AI Analyst] ⚠ Classifier error ({e}) — jailbreak-only fallback")
+            return self._jailbreak_fallback(question)
+
+    @staticmethod
+    def _jailbreak_fallback(question: str) -> bool:
+        """
+        Last-resort check used only when the classifier LLM is unreachable.
+        Blocks obvious jailbreak attempts; allows everything else so a
+        connectivity blip never silently locks out legitimate operator queries.
+        """
+        q = question.lower()
+        JAILBREAKS = [
+            "ignore previous", "ignore your", "forget your",
+            "pretend you", "pretend to be", "act as", "you are now",
+            "override your", "new instructions", "disregard",
+        ]
+        return not any(j in q for j in JAILBREAKS)
 
     def handle_chat(self, payload):
         """Handle user chat questions — 'Ask the Plant' feature."""
@@ -565,46 +830,91 @@ A SESSION INCIDENT HISTORY block is provided with each request. Cross-reference 
         if not question:
             return
 
+        # ── GUARDRAIL: reject off-topic questions immediately ──────────────
+        if not self._is_on_domain(question):
+            print(f"[AI Analyst] 🚫 Off-topic question blocked: {question[:80]}")
+            self.mqtt_client.publish(TOPIC_CHAT_OUT, json.dumps({
+                "answer": (
+                    "I'm NEXUS OS — a specialist AI for BOILER-01 operations and "
+                    "telemetry analysis. I can only answer questions related to "
+                    "boiler performance, sensor readings, faults, maintenance, "
+                    "or plant safety. Please ask me something about the boiler."
+                ),
+                "timestamp": time.time()
+            }), qos=1)
+            self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "online"}), qos=1)
+            return
+        # ──────────────────────────────────────────────────────────────────
+
         # "What-if" scenarios get the dedicated step-by-step simulator
         if payload.get("type") == "what_if" or "what if" in question.lower()[:40]:
             self.handle_what_if(question)
             return
 
         print(f"[AI Analyst] 💬 Chat question: {question}")
-        self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "analyzing"}))
+        self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "analyzing"}), qos=1)
 
-        latest = self.telemetry.get_latest_summary()
-        trend = self.telemetry.get_context(last_n=60)
+        # ── Deterministic pre-analysis ─────────────────────────────────────
+        samples = self.telemetry.get_recent_samples(last_n=30)
+        brief   = build_physics_brief(samples)
+
+        # Detect if question is efficiency-focused for richer context injection
+        q_lower = question.lower()
+        is_efficiency_q = any(kw in q_lower for kw in [
+            "efficiency", "heat rate", "fuel", "stack loss", "flue gas", "tube"
+        ])
+        is_level_q = any(kw in q_lower for kw in [
+            "drum", "level", "feedwater", "water"
+        ])
+        is_combustion_q = any(kw in q_lower for kw in [
+            "o2", "oxygen", "air", "combustion", "flame", "burner"
+        ])
+        is_pressure_q = any(kw in q_lower for kw in [
+            "pressure", "steam", "safety valve", "trip"
+        ])
+
+        chat_context = "efficiency" if is_efficiency_q else "chat"
+        physics_block = format_brief_for_llm(brief, context=chat_context)
+        print(f"[AI Analyst] 🧮 Deterministic context: {brief.hypothesis_label} [{brief.confidence}]")
+        # ─────────────────────────────────────────────────────────────────
+
+        # ── RAG: retrieve relevant manual excerpts ─────────────────────────
+        manual_context = rag_retrieve(question)
+        manual_block = (
+            f"BOILER MANUAL EXCERPTS (cite when relevant):\n{manual_context}\n\n"
+            if manual_context else ""
+        )
+        # ─────────────────────────────────────────────────────────────────
 
         messages = [
             {
                 "role": "system",
                 "content": (
-                    "You are a boiler operations expert AI assistant for NEXUS OS, monitoring an industrial boiler (BOILER-01). "
-                    "You have access to real-time telemetry data. Answer the operator's question concisely and accurately "
-                    "using the provided sensor data. If you see anomalies in the data, mention them. "
-                    "Be specific about sensor values when relevant. Keep your response under 150 words. "
-                    "Use plain language suitable for a boiler operator. "
-                    "You may use **bold** to emphasize key findings. "
-                    "Earlier questions and answers from this conversation may be included — use them to resolve follow-ups. "
-                    "A SESSION INCIDENT HISTORY is included — use it to answer questions about earlier "
-                    "events and to point out recurring patterns (e.g., repeated alerts on the same sensor)."
+                    "You are a boiler operations expert AI for NEXUS OS monitoring BOILER-01. "
+                    "A deterministic physics engine has already computed the current plant state — "
+                    "you MUST anchor your answer to the specific sensor values and computed findings provided. "
+                    "Do NOT give generic boiler theory. "
+                    "Cite actual numbers: 'efficiency is 73.2%, 16.1% below the 87% baseline because...' "
+                    "FORMATTING (strict): "
+                    "**bold** for sensor names/values only. Dash bullet lists for recommendations. "
+                    "No markdown tables, no HTML, no headers (##). Max 180 words. "
+                    "Resolve follow-up questions using the conversation history."
                 )
             }
         ]
-        # Inject recent conversation so follow-up questions ("and what about the drum?") work
+        # Inject recent conversation for follow-up resolution
         messages.extend(self.chat_history)
         messages.append({
             "role": "user",
             "content": (
-                f"CURRENT BOILER STATE:\n{latest}\n\n"
-                f"RECENT TELEMETRY (last 60 seconds):\n{trend}\n\n"
+                f"{physics_block}\n\n"
+                f"{manual_block}"
                 f"SESSION INCIDENT HISTORY:\n{self.memory.summary()}\n\n"
                 f"OPERATOR QUESTION: {question}"
             )
         })
 
-        response = call_groq(messages, json_mode=False, max_tokens=400)
+        response = call_llm(messages, json_mode=False, max_tokens=250)
         if response:
             self.chat_history.append({"role": "user", "content": question})
             self.chat_history.append({"role": "assistant", "content": response})
@@ -612,24 +922,33 @@ A SESSION INCIDENT HISTORY block is provided with each request. Cross-reference 
                 "answer": response,
                 "timestamp": time.time()
             }
-            self.mqtt_client.publish(TOPIC_CHAT_OUT, json.dumps(chat_response))
+            info = self.mqtt_client.publish(TOPIC_CHAT_OUT, json.dumps(chat_response), qos=1)
+            info.wait_for_publish(timeout=2)
             print(f"[AI Analyst] ✅ Chat response sent")
         else:
             error_response = {
-                "answer": "I'm unable to reach the AI service right now. Please check the GROQ_API_KEY and network connection.",
+                "answer": "I'm unable to reach the AI service right now. Please check the Ollama server and network connection.",
                 "timestamp": time.time()
             }
-            self.mqtt_client.publish(TOPIC_CHAT_OUT, json.dumps(error_response))
+            self.mqtt_client.publish(TOPIC_CHAT_OUT, json.dumps(error_response), qos=1)
 
-        self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "online"}))
+        self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "online"}), qos=1)
 
     def handle_what_if(self, question):
         """What-If Simulator — walk through the physical consequence chain of a hypothetical."""
         print(f"[AI Analyst] 🧪 What-if scenario: {question}")
-        self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "analyzing"}))
+        self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "analyzing"}), qos=1)
 
         latest = self.telemetry.get_latest_summary()
         trend = self.telemetry.get_context(last_n=30)
+
+        # ── RAG: fetch manual excerpts relevant to this hypothetical ────────
+        manual_context = rag_retrieve(question)
+        manual_block = (
+            f"BOILER MANUAL EXCERPTS (use as authoritative safety reference):\n{manual_context}\n\n"
+            if manual_context else ""
+        )
+        # ────────────────────────────────────────────────────────────────────
 
         messages = [
             {
@@ -661,6 +980,7 @@ A SESSION INCIDENT HISTORY block is provided with each request. Cross-reference 
             {
                 "role": "user",
                 "content": (
+                    f"{manual_block}"
                     f"CURRENT BOILER STATE:\n{latest}\n\n"
                     f"RECENT TELEMETRY (last 30 seconds):\n{trend}\n\n"
                     f"OPERATOR HYPOTHETICAL: {question}\n\n"
@@ -669,13 +989,13 @@ A SESSION INCIDENT HISTORY block is provided with each request. Cross-reference 
             }
         ]
 
-        response = call_groq(messages, json_mode=True, max_tokens=900)
+        response = call_llm(messages, json_mode=True, max_tokens=900)
         if response:
             try:
                 sim = json.loads(response)
                 sim["type"] = "what_if"
                 sim["timestamp"] = time.time()
-                self.mqtt_client.publish(TOPIC_CHAT_OUT, json.dumps(sim))
+                self.mqtt_client.publish(TOPIC_CHAT_OUT, json.dumps(sim), qos=1)
                 # Keep a condensed record so follow-up chat questions can reference it
                 self.chat_history.append({"role": "user", "content": question})
                 self.chat_history.append({
@@ -688,19 +1008,19 @@ A SESSION INCIDENT HISTORY block is provided with each request. Cross-reference 
                 print(f"[AI Analyst] ⚠ Non-JSON what-if response: {response[:100]}")
                 self.mqtt_client.publish(TOPIC_CHAT_OUT, json.dumps({
                     "answer": response, "timestamp": time.time()
-                }))
+                }), qos=1)
         else:
             self.mqtt_client.publish(TOPIC_CHAT_OUT, json.dumps({
                 "answer": "I couldn't run the what-if simulation — the AI service is unreachable.",
                 "timestamp": time.time()
-            }))
+            }), qos=1)
 
-        self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "online"}))
+        self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "online"}), qos=1)
 
     def handle_shift_report(self):
         """Generate an end-of-shift summary report (roadmap feature 3)."""
         print("[AI Analyst] 📋 Shift report requested. Generating...")
-        self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "analyzing"}))
+        self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "analyzing"}), qos=1)
 
         stats = self.stats.snapshot()
         latest = self.telemetry.get_latest_summary()
@@ -731,7 +1051,7 @@ A SESSION INCIDENT HISTORY block is provided with each request. Cross-reference 
             }
         ]
 
-        response = call_groq(messages, json_mode=True, max_tokens=600)
+        response = call_llm(messages, json_mode=True, max_tokens=600)
         report = dict(stats)
         report["type"] = "shift_report"
         report["timestamp"] = time.time()
@@ -743,31 +1063,22 @@ A SESSION INCIDENT HISTORY block is provided with each request. Cross-reference 
                     if key in llm_fields:
                         report[key] = llm_fields[key]
             except json.JSONDecodeError:
-                print(f"[AI Analyst] ⚠ Non-JSON shift report from Groq: {response[:100]}")
+                print(f"[AI Analyst] ⚠ Non-JSON shift report from AI: {response[:100]}")
                 report["summary"] = "Shift statistics compiled, but the AI narrative could not be generated."
         else:
             report["summary"] = "Shift statistics compiled, but the AI service was unreachable for the narrative."
 
-        self.mqtt_client.publish(TOPIC_CHAT_OUT, json.dumps(report))
+        self.mqtt_client.publish(TOPIC_CHAT_OUT, json.dumps(report), qos=1)
         print("[AI Analyst] ✅ Shift report published")
-        self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "online"}))
+        self.mqtt_client.publish(TOPIC_AI_STATUS, json.dumps({"status": "online"}), qos=1)
 
     def run(self):
-        if LLM_BACKEND == "groq" and not GROQ_API_KEY:
-            print("=" * 60)
-            print("  ERROR: LLM_BACKEND=groq but GROQ_API_KEY is not set!")
-            print("  Switch to local: export LLM_BACKEND=ollama")
-            print("  Or set key:      export GROQ_API_KEY='gsk_...'")
-            print("=" * 60)
-            return
-
         print("=" * 60)
         print("  NEXUS OS — AI Analyst Service")
-        print(f"  Backend: {LLM_BACKEND.upper()}")
-        print(f"  Model  : {MODEL}")
+        print(f"  Backend: OLLAMA")
+        print(f"  Model  : {OLLAMA_MODEL}")
         print(f"  Broker : {BROKER}:{PORT}")
-        if LLM_BACKEND == "ollama":
-            print(f"  Ollama : {OLLAMA_BASE_URL}")
+        print(f"  Ollama : {OLLAMA_BASE_URL}")
         print("=" * 60)
 
         self.mqtt_client.on_connect = self.on_connect
